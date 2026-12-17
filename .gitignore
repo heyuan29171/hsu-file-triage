@@ -1,6 +1,6 @@
 # progress / logs
-_triage_state.json
-_triage_log.csv
+_hsu_state.json
+_hsu_log.csv
 _pipelog.txt
 *.zip
 
