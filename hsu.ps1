@@ -5,7 +5,7 @@
   press one key, and it files it away into a category folder and
   opens the next one.
 
-  Put this script (and hsu.cmd) in the folder that directly holds
+  Put this script, _review.ps1 and hsu.cmd in the folder that directly holds
   the items, then double-click hsu.cmd.
 
   Keys:
@@ -26,7 +26,8 @@ param(
     [int]$Start = 0,
     [switch]$Any,
     [switch]$NoPreview,
-    [switch]$Undo,
+    [switch]$Undo, [switch]$UndoLast, [switch]$Review, [switch]$Anonymous,
+    [switch]$ExportReview, [switch]$Recheck,
     [switch]$Portable,
     [switch]$PinConsole
 )
@@ -352,7 +353,7 @@ function Test-Wanted([System.IO.FileInfo]$f) {
 
 function Get-LoosePpt([string]$dir) {
     Get-ChildItem -LiteralPath $dir -File -ErrorAction SilentlyContinue |
-        Where-Object { Test-Wanted $_ } |
+        Where-Object { (Test-ReviewItem $_) -and (Test-Wanted $_) } |
         Sort-Object Length -Descending |
         Select-Object -First 1
 }
@@ -364,7 +365,7 @@ function Load-State {
     return $null
 }
 
-function Save-State($s) { $s | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $statePath -Encoding UTF8 }
+function Save-State($s) { if ($Recheck) { $s = $s.PSObject.Copy(); $s.Current = 1 }; $s | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $statePath -Encoding UTF8 }
 
 function Sync-State {
     $old = Load-State
@@ -373,10 +374,11 @@ function Sync-State {
     if ($old) {
         if ($old.PSObject.Properties['Current'] -and [int]$old.Current -gt 0) { $prevCurrent = [int]$old.Current }
         foreach ($it in @($old.Items)) {
+            Assert-Leaf $it.Name
             $items += [pscustomobject]@{
                 Kind    = if ($it.PSObject.Properties['Kind'] -and $it.Kind) { $it.Kind } else { 'dir' }
                 Name    = $it.Name
-                File    = $it.File
+                File    = $null
                 Verdict = if ($it.PSObject.Properties['Verdict']) { $it.Verdict } else { $null }
                 Time    = if ($it.PSObject.Properties['Time']) { $it.Time } else { $null }
             }
@@ -389,7 +391,7 @@ function Sync-State {
     foreach ($it in $state.Items) { $known[$it.Name] = 1 }
 
     Get-ChildItem -LiteralPath $root -Directory -ErrorAction SilentlyContinue |
-        Where-Object { $_.Name -notlike '_*' -and $_.Name -notin $Categories } |
+        Where-Object { (Test-ReviewItem $_) -and $_.Name -notlike '_*' -and $_.Name -notin $Categories } |
         Sort-Object Name |
         ForEach-Object {
             if (-not $known.ContainsKey($_.Name)) {
@@ -402,7 +404,7 @@ function Sync-State {
         }
 
     Get-ChildItem -LiteralPath $root -File -ErrorAction SilentlyContinue |
-        Where-Object { Test-Wanted $_ -and -not $_.Name.StartsWith('_') } |
+        Where-Object { (Test-ReviewItem $_) -and (Test-Wanted $_) -and -not $_.Name.StartsWith('_') -and $_.Name -notin 'hsu.ps1','hsu.cmd' } |
         Sort-Object Name |
         ForEach-Object {
             $n = $_.Name
@@ -413,20 +415,14 @@ function Sync-State {
         }
 
     $alive = @()
+    $position = 0
     foreach ($it in @($state.Items)) {
-        if ($it.Verdict) { $alive += $it; continue }
-        if ($it.Kind -eq 'file') {
-            if ($it.File -and (Test-Path -LiteralPath $it.File)) { $alive += $it }
-        } else {
-            $d = Join-Path $root $it.Name
-            if (Test-Path -LiteralPath $d) {
-                if (-not $it.File -or -not (Test-Path -LiteralPath $it.File)) {
-                    $f = Get-LoosePpt $d
-                    if ($f) { $it.File = $f.FullName }
-                }
-                if ($it.File) { $alive += $it }
-            }
+        $position++
+        if (!$it.Verdict -or $it.Verdict -eq '待复审') {
+            $it.File = Get-ReviewFile $it
         }
+        if ($it.Verdict -or $it.File) { $alive += $it }
+        elseif (!$Start -and $position -lt $prevCurrent) { $state.Current-- }
     }
     $state.Items = @($alive)
     Save-State $state
@@ -490,11 +486,17 @@ function Remove-EmptyJunk([string]$path) {
 }
 
 function Move-ToCategory($item, [string]$cat) {
+    Assert-Category $cat
+    $checked = Get-ReviewFile $item
+    if (!$checked -or !$item.File -or [IO.Path]::GetFullPath($item.File) -ne $checked) {
+        return 'Review source changed. Restart to rescan.'
+    }
     $dstDir = Join-Path $root $cat
+    if ((Test-Path -LiteralPath $dstDir) -and ((Get-Item -LiteralPath $dstDir -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Invalid destination' }
     if (-not (Test-Path -LiteralPath $dstDir)) { New-Item -ItemType Directory -Path $dstDir | Out-Null }
 
     if ($item.Kind -eq 'file') {
-        $src = $item.File
+        $src = $checked
         if (-not (Test-Path -LiteralPath $src)) { return 'file not found' }
         $leaf = Split-Path $src -Leaf
         $final = Join-Path $dstDir $leaf
@@ -505,9 +507,9 @@ function Move-ToCategory($item, [string]$cat) {
             while (Test-Path -LiteralPath (Join-Path $dstDir ("{0} ({1}){2}" -f $stem, $n, $ext))) { $n++ }
             $final = Join-Path $dstDir ("{0} ({1}){2}" -f $stem, $n, $ext)
         }
-        if (Move-Raw $src $final) { return "moved -> $cat" }
+        if (Move-Raw $src $final) { return Complete-Move $item $cat $final }
         Reset-Viewers
-        if (Move-Raw $src $final) { return "moved -> $cat" }
+        if (Move-Raw $src $final) { return Complete-Move $item $cat $final }
         return "MOVE FAILED: $script:lastMoveError"
     }
 
@@ -515,38 +517,18 @@ function Move-ToCategory($item, [string]$cat) {
     if (-not (Test-Path -LiteralPath $src)) { return 'folder not found' }
     $final = Join-Path $dstDir $item.Name
     if (Test-Path -LiteralPath $final) {
-        Remove-EmptyJunk $final
+
         if (Test-Path -LiteralPath $final) {
             $n = 2
             while (Test-Path -LiteralPath ($final + " ($n)")) { $n++ }
             $final = $final + " ($n)"
         }
     }
-    if (Move-Raw $src $final) { return "moved -> $cat" }
+    if (Move-Raw $src $final) { return Complete-Move $item $cat $final }
     Reset-Viewers
-    if (Move-Raw $src $final) { return "moved -> $cat" }
+    if (Move-Raw $src $final) { return Complete-Move $item $cat $final }
     return "MOVE FAILED: $script:lastMoveError"
 }
-function Invoke-Undo {
-    if (-not (Test-Path -LiteralPath $logPath)) { Write-Host "没有日志，无法撤销。" -ForegroundColor Yellow; return }
-    $rows = @(Import-Csv -LiteralPath $logPath -Encoding UTF8)
-    $done = @($rows | Where-Object { $Categories -contains $_.分类 })
-    if ($done.Count -eq 0) { Write-Host "没有可撤销的移动。" ; return }
-    Write-Host "将把 $($done.Count) 项移回原位（最近的在最前）。" -ForegroundColor Yellow
-    $ans = Read-Host "确认撤销？(y/N)"
-    if ($null -eq $ans) { return }
-    if ($ans.Trim() -notmatch '^(y|yes|是)$') { return }
-    $ok = 0
-    foreach ($r in $done) {
-        $src = Join-Path (Join-Path $root $r.分类) $r.名称
-        $dst = Join-Path $root $r.名称
-        if (Test-Path -LiteralPath $src) {
-            try { Move-Item -LiteralPath $src -Destination $dst -Force; $ok++ } catch { Write-Host "失败：$($r.名称)" -ForegroundColor Yellow }
-        }
-    }
-    "已撤销 $ok 项。"
-}
-
 # ---------------------------------------------------------------- preview
 
 function Show-Counter($state) {
@@ -575,8 +557,8 @@ function Show-Preview($state) {
     foreach ($it in $sample) {
         $k++
         Write-Host ("-" * 72) -ForegroundColor DarkGray
-        Write-Host "预览 [$k/$n] $($it.Name)" -ForegroundColor Cyan
-        $h = Open-Item $it.File
+        Write-Host "预览 [$k/$n] $(if (!$Anonymous) { $it.Name })" -ForegroundColor Cyan
+        $h = Open-Review $it.File
         if ($h -ne [IntPtr]::Zero) { $script:openedHandles += $h }
         Focus-Console
         $a = Read-Host "        看完按回车换下一份（q 结束预览）"
@@ -590,19 +572,33 @@ function Show-Preview($state) {
 
 # ---------------------------------------------------------------- main
 
-if ($Undo) { Invoke-Undo; return }
+. (Join-Path $PSScriptRoot '_review.ps1')
+$Categories = @($Categories | ForEach-Object { $_.Split(',') })
+foreach ($c in $Categories) { Assert-Category $c }
+if (!$Categories.Count -or @($Categories | Sort-Object -Unique).Count -ne $Categories.Count) { throw 'Specify unique categories.' }
+if ($Undo -or $UndoLast) { Invoke-Undo; return }
+if ($ExportReview) { Export-Review; return }
 
 Set-ConsoleLayout
 $state = Sync-State
+if ($Recheck) {
+    $reviewNames = @{}
+    $NoPreview = $true
+    foreach ($it in $state.Items) {
+        if ($it.Verdict -eq '待复审') { $reviewNames[$it.Name] = 1 }
+    }
+    $state.Current = 1
+}
 $total = @($state.Items).Count
 
 Write-Host ""
 Write-Host "=== HSU · 文件批量分拣 ===" -ForegroundColor Cyan
-Write-Host "目录：$root"
-Write-Host "待处理 $total 项，从第 $($state.Current) 项开始"
+if (!$Anonymous) { Write-Host "目录：$root" }
+if ($Recheck) { Write-Host "待复审 $($reviewNames.Count) 项" }
+else { Write-Host "待处理 $total 项，从第 $($state.Current) 项开始" }
 Write-Host ("分类：" + ($Categories -join ' / '))
 Write-Host (Show-Counter $state)
-$keyHelp = '1/2/3=分类  Enter=第一类  s=跳过  r=重开  o=文件夹  k=重置  q=退出'
+$keyHelp = '1/2/3=分类  Enter=第一类  v=待复审  s=跳过  r=重开  o=文件夹  k=重置  q=退出'
 Write-Host "按键：$keyHelp" -ForegroundColor DarkGray
 Write-Host ""
 
@@ -623,10 +619,16 @@ while ($true) {
     if ($idx -lt 1) { $idx = 1 }
     $item = @($state.Items)[$idx - 1]
     if (-not $item) { Write-Host "全部完成。" -ForegroundColor Green; break }
-    if ($item.Verdict) { $state.Current = $idx + 1; Save-State $state; continue }
+    if ($Recheck -and !$reviewNames[$item.Name]) { $state.Current++; continue }
+    if (!$Recheck -and $item.Verdict) { $state.Current = $idx + 1; Save-State $state; continue }
 
+    if ($Recheck -and (!$item.File -or !(Test-Path -LiteralPath $item.File))) {
+        Write-Warning "[$idx/$total] 暂时无法打开，保留待复审状态。"
+        $state.Current++
+        continue
+    }
     if (-not $item.File -or -not (Test-Path -LiteralPath $item.File)) {
-        Write-Host "[$idx/$total] $($item.Name)  -> 没有可打开的文件，自动跳过" -ForegroundColor Yellow
+        Write-Host "[$idx/$total] $(if (!$Anonymous) { $item.Name })  -> 没有可打开的文件，自动跳过" -ForegroundColor Yellow
         $item.Verdict = '跳过'
         $item.Time = (Get-Date).ToString('s')
         Write-Log $item '跳过' 'no file'
@@ -637,11 +639,11 @@ while ($true) {
 
     $sizeMb = [Math]::Round((Get-Item -LiteralPath $item.File).Length / 1MB, 1)
     Write-Host ("-" * 72) -ForegroundColor DarkGray
-    Write-Host "[$idx/$total] $($item.Name)" -ForegroundColor Cyan
-    Write-Host "        文件：$(Split-Path $item.File -Leaf)   ${sizeMb} MB"
+    Write-Host "[$idx/$total] $(if (!$Anonymous) { $item.Name })" -ForegroundColor Cyan
+    Write-Host "        文件：$(if (!$Anonymous) { Split-Path $item.File -Leaf })   ${sizeMb} MB"
     Write-Host (Show-Counter $state)
 
-    $handle = Open-Item $item.File
+    $handle = Open-Review $item.File
     if ($handle -ne [IntPtr]::Zero) {
         $script:openedHandles += $handle
         $script:openedPids += [HsuUi]::PidOf($handle)
@@ -656,11 +658,13 @@ while ($true) {
         if ($null -eq $ans) { $verdict = '__quit__'; break }
         $ans = $ans.Trim()
         if ($ans -match '^(q|quit|exit|退出)$') { $verdict = '__quit__'; break }
+        if ($ans -eq 'v') { $verdict = '待复审'; break }
         if ($ans -match '^(s|skip|跳过)$') { $verdict = '跳过'; break }
         if ($ans -eq '') { $verdict = $Categories[0]; break }
         if ($ans -match '^(r|reopen|重开)$') { $verdict = '__reopen__'; break }
         if ($ans -match '^(k|reset|重置)$') { $verdict = '__reset__'; break }
         if ($ans -match '^(o|open|打开)$') {
+            if ($Anonymous) { continue }
             Start-Process -FilePath 'explorer.exe' -ArgumentList ('/select,"{0}"' -f $item.File)
             $verdict = $null
             continue
@@ -689,8 +693,17 @@ while ($true) {
 
     Close-AllViewers
 
+    $score = $null
+    $memo = ''
+    if ($Review -and $Categories -contains $verdict) {
+        $score = Read-Score
+        if ($null -eq $score) { Save-State $state; break }
+        $memo = Read-Host 'Notes'
+        if ($null -eq $memo) { Save-State $state; break }
+    }
     $note = if ($Categories -contains $verdict) { Move-ToCategory $item $verdict } else { 'skipped' }
-    if ($note -like 'MOVE FAILED*') {
+    if ($Categories -contains $verdict -and $note -notlike 'moved -> *') {
+        if ($Anonymous) { $note = 'Move failed' }
         Write-Host "        移动失败：$note" -ForegroundColor Red
         Write-Host "        已尝试自动清理，请再选一次这个分类。" -ForegroundColor Red
         continue

@@ -9,12 +9,13 @@
 不联网、不装任何东西、不改文件内容。
 
 【怎么用】
-1. 把 hsu.ps1 和 hsu.cmd 复制到「直接装着各个作品/条目」的那个目录：
+1. 把 hsu.ps1、_review.ps1 和 hsu.cmd 复制到「直接装着各个作品/条目」的那个目录：
 
       D:\评审\
         ├─ 队伍A\              ← 每个文件夹算一个条目
         ├─ 队伍B\
         ├─ 散装作品.pptx       ← 散装文件也行
+        ├─ _review.ps1
         ├─ hsu.cmd
         └─ hsu.ps1
 
@@ -27,6 +28,7 @@
 
       1 / 2 / 3      归到第 1 / 2 / 3 类（默认 好 / 中 / 坏）
       直接回车       归到第 1 类
+      v              待复审，文件留在原位
       s              跳过（不移动，只记一笔）
       r              重开当前这份
       o              打开当前文件夹
@@ -36,6 +38,7 @@
 【会生成】
   好\ 中\ 坏\            分类结果（整个文件夹搬过去，内部不动）
   _hsu_state.json        进度，断了重跑会接着来
+  _hsu_moves.jsonl       分轮记录实际移动和撤销，撤销时需要此文件
   _hsu_log.csv           明细，可直接用 Excel 打开
 
 【常用参数】
@@ -44,9 +47,17 @@
   hsu.cmd -Categories 通过,待定,淘汰  自定义分类名
   hsu.cmd -Any                       不限文件类型
   hsu.cmd -Exts pdf,pptx,docx        只认这些类型
-  hsu.cmd -Undo                      撤销上一次的移动
+  hsu.cmd -Undo                      撤销最近仍有记录的一轮
+  hsu.cmd -UndoLast                  只撤销最近一项
+  hsu.cmd -Review                    分类后录入 0 至 100 的整数分和备注，评分时按 q 退出
+  hsu.cmd -Recheck                   复审按 v 标记的条目
+  hsu.cmd -ExportReview              导出 Excel 可读的 XML 评审表
+  hsu.cmd -Anonymous                 隐藏原名，用随机文件名打开临时副本
+  hsu.cmd -Anonymous -ExportReview   用编号代替原名导出，备注仍按原文保留
 
 【注意】
+· 匿名副本留在系统临时目录 hsu-preview-随机编号 下。内容和元数据可能含姓名，原名仍在进度和日志里。
+· 若撤销提示冲突，请核对原件和分类目录后再试。保留 _hsu_moves.jsonl，旧版 CSV 不能用于撤销。
 · Windows 专用，PowerShell 5.1 即可（系统自带，无需安装）
 · 用你电脑上已关联的程序打开文件：Office、WPS、LibreOffice、看图、播放器都行
 · 跑的时候不要手动改名或移动这些文件夹

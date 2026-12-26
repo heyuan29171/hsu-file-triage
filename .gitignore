@@ -9,3 +9,5 @@ Thumbs.db
 desktop.ini
 .DS_Store
 dist/
+
+_hsu_*
